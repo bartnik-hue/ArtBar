@@ -9,9 +9,10 @@ import { LedManager } from './LedManager.js?v=133';
 import { Tour } from './Tour.js?v=132';
 import { CalibrationTool } from './CalibrationTool.js';
 import { AiTextureService, AI_STYLE_PRESETS } from './AiTextureService.js';
-import { t, getCurrentLang, applyLanguage, initI18n, formatBarSpan, formatShelfSpan, getTranslatedMailto, onLanguageChange } from './i18n.js?v=133';
+import { t, getCurrentLang, applyLanguage, initI18n, formatBarSpan, formatShelfSpan, getTranslatedMailto, onLanguageChange } from './i18n.js?v=138';
 import { computePrintSpec, renderPrintSpecHTML, moduleGraphicSpecText } from './PrintSpec.js?v=98';
-import { buildTechDrawingSVG, printTechDrawing } from './TechDrawing.js?v=110';
+import { buildTechDrawingSVG, printTechDrawing } from './TechDrawing.js?v=137';
+import { captureCleanViews, openProjectCard } from './ProjectCard.js?v=137';
 import { Wizard } from './Wizard.js?v=120';
 
 // Natychmiastowa inicjalizacja wielojęzyczności przy ładowaniu modułu
@@ -69,6 +70,8 @@ class ArtbarApp {
 
         this.initEvents();
         this.initUI();
+        this.initFullscreen();
+        this.initLeaveGuard();
 
         // Uruchom pętlę renderowania od razu
         this.animate();
@@ -746,6 +749,60 @@ class ArtbarApp {
         }
     }
 
+    /** Odcisk stanu projektu (moduły + grafika + LED) do wykrywania niezapisanych zmian. */
+    projectSignature() {
+        try {
+            const p = this.barBuilder.exportProject(null, this.brandingManager.getSettings(), this.ledManager.getSettings());
+            delete p.savedAt;
+            return JSON.stringify(p);
+        } catch (e) { return ''; }
+    }
+
+    markProjectSaved() { this.savedSignature = this.projectSignature(); }
+
+    hasUnsavedProject() {
+        if (!this.barBuilder.modules.length) return false;
+        return this.projectSignature() !== this.savedSignature;
+    }
+
+    /** Ostrzeżenie przed zamknięciem karty / odświeżeniem, gdy projekt nie jest zapisany do pliku. */
+    initLeaveGuard() {
+        this.savedSignature = this.projectSignature();
+        const guard = (e) => {
+            if (!this.hasUnsavedProject()) return;
+            e.preventDefault();
+            e.returnValue = t('leave_warning');
+            return e.returnValue;
+        };
+        window.addEventListener('beforeunload', guard);
+        try { if (window.parent && window.parent !== window) window.parent.addEventListener('beforeunload', guard); } catch (e) { /* inna domena */ }
+    }
+
+    /** Przycisk pełnego ekranu (Fullscreen API; w iframe wymaga allow="fullscreen"). */
+    initFullscreen() {
+        const btn = document.getElementById('btn-fullscreen');
+        if (!btn) return;
+        const root = document.documentElement;
+        const req = root.requestFullscreen || root.webkitRequestFullscreen;
+        if (!req || document.fullscreenEnabled === false) { btn.style.display = 'none'; return; }
+        const isFs = () => !!(document.fullscreenElement || document.webkitFullscreenElement);
+        const sync = () => {
+            const on = isFs();
+            btn.classList.toggle('active', on);
+            btn.querySelector('.fs-on').style.display = on ? 'none' : '';
+            btn.querySelector('.fs-off').style.display = on ? '' : 'none';
+        };
+        btn.addEventListener('click', () => {
+            try {
+                const p = isFs() ? (document.exitFullscreen || document.webkitExitFullscreen).call(document) : req.call(root);
+                if (p && p.catch) p.catch(e => console.warn('Pełny ekran niedostępny:', e));
+            } catch (e) { console.warn('Pełny ekran niedostępny:', e); }
+        });
+        document.addEventListener('fullscreenchange', sync);
+        document.addEventListener('webkitfullscreenchange', sync);
+        sync();
+    }
+
     initUI() {
         // Dostosowanie dymka podpowiedzi dla ekranów dotykowych (telefony/tablety)
         if (window.matchMedia && window.matchMedia('(pointer: coarse)').matches) {
@@ -902,6 +959,7 @@ class ArtbarApp {
                 document.body.removeChild(a);
                 URL.revokeObjectURL(url);
 
+                this.markProjectSaved();
                 this.showToast(t('toast_layout_saved', { filename }));
             } catch (err) {
                 console.error('Błąd zapisu projektu:', err);
@@ -982,6 +1040,7 @@ class ArtbarApp {
                         document.getElementById('branding-adjust-controls').style.display = 'none';
                     }
                     this.showToast(t('toast_layout_loaded'));
+                    setTimeout(() => this.markProjectSaved(), 900);
                 } catch (err) {
                     console.error('Błąd wczytywania pliku projektu:', err);
                     alert(t('alert_layout_load_failed'));
@@ -1439,9 +1498,7 @@ class ArtbarApp {
         });
 
         // Drukuj zestawienie
-        document.getElementById('btn-print-spec').addEventListener('click', () => {
-            window.print();
-        });
+        document.getElementById('btn-print-spec')?.addEventListener('click', () => openProjectCard(this));
 
         // Jednolity kolor frontów i regałów
         document.querySelectorAll('.solid-chips').forEach(row => {
@@ -1677,15 +1734,10 @@ class ArtbarApp {
             };
             this.currentExportedData = projectData;
 
-            // Zrzut ekranu 3D aktualnego widoku baru
-            try {
-                this.renderer.render(this.scene, this.camera);
-                const screenshotUrl = this.canvas.toDataURL('image/jpeg', 0.85);
-                const previewImg = document.getElementById('quote-preview-img');
-                if (previewImg) previewImg.src = screenshotUrl;
-            } catch (err) {
-                console.warn('Nie udało się wygenerować zrzutu ekranu 3D:', err);
-            }
+            // Czyste zrzuty 3D (bez interfejsu, siatki i uchwytów edytora)
+            this.cleanViews = captureCleanViews(this);
+            const previewImg = document.getElementById('quote-preview-img');
+            if (previewImg && this.cleanViews[0]) previewImg.src = this.cleanViews[0].url;
 
             const now = new Date();
             const dateEl = document.getElementById('quote-preview-date');
@@ -1801,7 +1853,8 @@ class ArtbarApp {
         btnDownloadPdf?.addEventListener('click', () => {
             const stats = this.barBuilder.getStats();
             const ledColor = this.ledManager.getSettings()?.color || '#facb7d';
-            const previewSrc = document.getElementById('quote-preview-img')?.src || '';
+            const views = this.cleanViews?.length ? this.cleanViews : captureCleanViews(this);
+            const sheetsSvg = buildTechDrawingSVG(this.barBuilder, this.brandingManager, this.currentLang) || '';
             const totalBar = stats.BAR_STRAIGHT + stats.BAR_CORNER;
             const totalFridges = stats.BACK_FRIDGE + stats.BACK_FRIDGE_SLIM;
             const lenStr = this.currentLang === 'en'
@@ -1848,7 +1901,15 @@ class ArtbarApp {
 <meta charset="UTF-8">
 <title>ArtBar Solutions - ${isEn ? 'Bar 3D Specification' : 'Specyfikacja Baru 3D'}</title>
 <style>
-  body { font-family: Arial, sans-serif; color: #111; margin: 28px 36px; line-height: 1.45; font-size: 13px; }
+  @page { size: A4 portrait; margin: 14mm 12mm; }
+  @page sheet { size: A4 landscape; margin: 0; }
+  body { font-family: Arial, sans-serif; color: #111; margin: 0; line-height: 1.45; font-size: 13px; }
+  .views { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 14px; }
+  .views figure { margin: 0; } .views img { width: 100%; display: block; border-radius: 6px; background: #0a0a0a; }
+  .views figcaption { font-size: 10px; color: #666; margin-top: 3px; text-align: center; }
+  .sheets { page: sheet; break-before: page; }
+  .sheets svg { width: 297mm; height: 210mm; display: block; break-after: page; }
+  .sheets svg:last-child { break-after: auto; }
   .header { display: flex; justify-content: space-between; align-items: center; border-bottom: 2px solid #c39f65; padding-bottom: 10px; margin-bottom: 18px; }
   .brand { font-size: 20px; font-weight: 700; letter-spacing: 1px; color: #111; }
   .brand span { color: #b58938; }
@@ -1870,7 +1931,7 @@ class ArtbarApp {
     <div class="date">${dateStr}</div>
   </div>
   <h1>${isEn ? '3D Bar Project Specification' : 'Specyfikacja techniczna projektu baru 3D'}</h1>
-  ${previewSrc ? `<img class="preview" src="${previewSrc}" alt="3D Bar">` : ''}
+  ${views.length ? `<div class="views">${views.map(v => `<figure><img src="${v.url}" alt=""><figcaption>${esc(v.label)}</figcaption></figure>`).join('')}</div>` : ''}
 
   <h2>${isEn ? 'YOUR PROJECT' : 'TWÓJ PROJEKT'}</h2>
   <table>
@@ -1908,6 +1969,7 @@ class ArtbarApp {
   <div class="notes-box">${esc(notes) || emptyVal}</div>
 
   <div class="footer">ArtBar Solutions · https://artbar.com.pl · eventy@artbar.com.pl</div>
+  ${sheetsSvg ? `<div class="sheets">${sheetsSvg}</div>` : ''}
 </body>
 </html>`);
             printWin.document.close();
